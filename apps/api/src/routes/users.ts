@@ -23,7 +23,7 @@ const FINGER_NAMES = [
 ];
 
 export async function userRoutes(app: FastifyInstance): Promise<void> {
-  app.post(
+    app.post(
     "/users/enroll",
     { preHandler: requireAdmin },
     async (req, reply) => {
@@ -34,78 +34,61 @@ export async function userRoutes(app: FastifyInstance): Promise<void> {
       const { name, role } = parsed.data;
       const adminId = req.admin!.adminId;
 
-      // 1. Capture 10 fingers
-      const result = await bridge.enroll(10);
+      const result = await bridge.capture(); 
       if (!result.ok) {
-        return reply.code(502).send({ error: "Enrollment failed at scanner", reason: result.error });
+        return reply.code(502).send({ error: "Failed to read finger", reason: result.error });
       }
 
-      if (result.fmds.length !== 10) {
-        return reply.code(502).send({ error: "Did not capture all 10 fingers", reason: "SCANS_MISMATCH" });
-      }
-
-      // 2. Check if any of the 10 fingers match each other (Duplicate check)
-      for (let i = 0; i < result.fmds.length; i++) {
-        for (let j = i + 1; j < result.fmds.length; j++) {
-          // Ask the bridge to compare finger i to finger j
-          const match = await bridge.identify(result.fmds[i], [
-            { userId: "temp", fmd: result.fmds[j] }
-          ]);
-          
-          // If they match (score < threshold), they used the same finger twice
-          if (match.ok && match.match && match.match.score < 25000) {
-            const finger1 = FINGER_NAMES[i];
-            const finger2 = FINGER_NAMES[j];
-            await logAdminAction(adminId, "ENROLL_BLOCKED_DUPLICATE_FINGER", null, `${finger1} matches ${finger2}`);
-            return reply.code(400).send({
-              error: `You scanned the same finger twice. ${finger1} matches ${finger2}. Please scan 10 different fingers.`,
-              reason: "DUPLICATE_FINGER_IN_BATCH",
-            });
-          }
+      // 2. Check against existing database users
+      try {
+        const dup = await findDuplicate(result.fmd);
+        if (dup) {
+          await logAdminAction(adminId, "ENROLL_BLOCKED_DUPLICATE", dup.userId, `attempted name=${name}`);
+          return reply.code(409).send({
+            error: `This finger is already enrolled as ${dup.name}`,
+            reason: "ALREADY_ENROLLED",
+            existingName: dup.name,
+          });
         }
+      } catch {
+        return reply.code(502).send({ error: "Couldn't check existing fingerprints", reason: "BRIDGE_ERROR" });
       }
 
-      // 3. Check against existing database users
-      for (let i = 0; i < result.fmds.length; i++) {
-        try {
-          const dup = await findDuplicate(result.fmds[i]);
-          if (dup) {
-            await logAdminAction(adminId, "ENROLL_BLOCKED_DUPLICATE", dup.userId, `attempted name=${name} on finger ${FINGER_NAMES[i]}`);
-            return reply.code(409).send({
-              error: `${FINGER_NAMES[i]} is already enrolled as ${dup.name}`,
-              reason: "ALREADY_ENROLLED",
-              existingName: dup.name,
-            });
+      // 3. Encrypt and save this single finger
+      const enc = encryptTemplate(result.fmd);
+      
+      // If this is the first finger, create the user. Otherwise, add to existing.
+      // (We'll pass a temporary userId from the frontend to link them)
+      const existingUser = await prisma.user.findFirst({ where: { name } });
+      
+      let user;
+      if (existingUser) {
+        user = existingUser;
+        await prisma.template.create({
+          data: {
+            userId: user.id,
+            fmd: enc.ciphertext,
+            iv: enc.iv,
+            authTag: enc.authTag,
           }
-        } catch {
-          return reply.code(502).send({ error: "Couldn't check existing fingerprints", reason: "BRIDGE_ERROR" });
-        }
-      }
-
-      // 4. Encrypt and save all 10 templates
-      const encryptedTemplates = result.fmds.map((fmd) => {
-        const enc = encryptTemplate(fmd);
-        return {
-          fmd: enc.ciphertext,
-          iv: enc.iv,
-          authTag: enc.authTag,
-        };
-      });
-
-      const user = await prisma.user.create({
-        data: {
-          name,
-          role,
-          templates: {
-            create: encryptedTemplates,
+        });
+      } else {
+        user = await prisma.user.create({
+          data: {
+            name,
+            role,
+            templates: {
+              create: {
+                fmd: enc.ciphertext,
+                iv: enc.iv,
+                authTag: enc.authTag,
+              },
+            },
           },
-        },
-        select: { id: true, name: true, role: true, createdAt: true },
-      });
+        });
+      }
 
-      await logAdminAction(adminId, "ENROLL", user.id, `name=${name}, fingers=10`);
-
-      return reply.code(201).send({ user, scansUsed: 10 });
+      return reply.code(201).send({ user, scansUsed: 1 });
     }
   );
 

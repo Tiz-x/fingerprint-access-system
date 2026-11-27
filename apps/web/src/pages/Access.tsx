@@ -1,15 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
+import Door3D from "../components/Door3D";
 import {
   ArrowLeft,
-  Check,
-  CircleAlert,
   Fingerprint,
   Lock,
   LockOpen,
-  TriangleAlert,
-  X,
-  type LucideIcon,
+  
 } from "lucide-react";
 import { api, ApiError } from "../lib/api";
 
@@ -32,18 +29,15 @@ interface VerifyResponse {
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
-// Tells the bridge to stop waiting for a finger and close the small scanner window.
 function releaseScanner() {
   void fetch("/api/access/cancel", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: "{}",
-    keepalive: true, // lets the request finish even while the page is closing
+    keepalive: true,
   }).catch(() => {});
 }
 
-// Open /access?preview=granted (or denied, unclear, empty, offline, ready)
-// to look at a screen without scanning anything.
 const PREVIEWS: Record<string, View> = {
   ready: { kind: "ready" },
   granted: { kind: "granted", name: "Amina Okafor", seconds: 5 },
@@ -59,22 +53,6 @@ const OFFLINE_DETAIL: Record<string, string> = {
   BRIDGE_UNREACHABLE: "The scanner bridge isn't running on this computer.",
   DEVICE_NOT_FOUND: "Plug the fingerprint reader into a USB port.",
   BRIDGE_ERROR: "The reader reported an error.",
-};
-
-const GLYPH: Record<Tone, LucideIcon> = {
-  idle: Fingerprint,
-  ok: Check,
-  bad: X,
-  warn: CircleAlert,
-  off: TriangleAlert,
-};
-
-const LED_TEXT: Record<Tone, string> = {
-  idle: "Ready",
-  ok: "Unlocked",
-  bad: "Denied",
-  warn: "Try again",
-  off: "Offline",
 };
 
 function toneOf(v: View): Tone {
@@ -190,7 +168,7 @@ export default function Access() {
           switch (res.reason) {
             case "NO_FINGER":
             case "TIMEOUT":
-              setView({ kind: "ready" }); // nobody there, listen again
+              setView({ kind: "ready" });
               pause = 300;
               break;
             case "POOR_QUALITY":
@@ -229,7 +207,7 @@ export default function Access() {
   }
 
   useEffect(() => {
-    if (PREVIEW) return; // preview mode never touches the scanner
+    if (PREVIEW) return;
     mounted.current = true;
     if (!running.current) {
       running.current = true;
@@ -245,7 +223,6 @@ export default function Access() {
 
   const tone = toneOf(view);
   const { title, sub } = describe(view);
-  const Glyph = GLYPH[tone];
   const unlocked = view.kind === "granted";
 
   return (
@@ -283,20 +260,10 @@ export default function Access() {
         </footer>
       </div>
 
-      <div className="kiosk-wall" aria-hidden="true">
-        <div className="device">
-          <div className="device-status">
-            <span className="device-led" />
-            {LED_TEXT[tone]}
-          </div>
-          <div className="sensor">
-            <span className="sensor-ring sensor-ring-a" />
-            <span className="sensor-ring sensor-ring-b" />
-            <span className="sensor-face">
-              <Glyph size={72} strokeWidth={1.1} />
-            </span>
-          </div>
-          <div className="device-slot" />
+      {/* RIGHT SIDE: The 3D Door */}
+      <div className="kiosk-wall" style={{ display: "flex", alignItems: "center", justifyContent: "center", padding: "2rem" }}>
+        <div style={{ width: "100%", maxWidth: 500 }}>
+          <Door3D isOpen={unlocked} />
         </div>
       </div>
     </div>

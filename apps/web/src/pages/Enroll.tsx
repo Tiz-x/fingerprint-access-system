@@ -2,6 +2,8 @@ import { useEffect, useState, type FormEvent } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { CircleCheck, Fingerprint } from "lucide-react";
 import { api, ApiError } from "../lib/api";
+import HandTracker from "../components/HandTracker";
+import { FINGER_ORDER, FINGER_LABELS, type Finger, type FingerStatus } from "../components/fingers";
 
 type Phase = "form" | "scanning" | "done" | "error";
 
@@ -39,6 +41,9 @@ function explain(err: unknown): string {
   }
 }
 
+const defaultStatuses = () =>
+  Object.fromEntries(FINGER_ORDER.map((f: Finger) => [f, "pending"])) as Record<Finger, FingerStatus>;
+
 export default function Enroll() {
   const navigate = useNavigate();
 
@@ -49,6 +54,9 @@ export default function Enroll() {
   const [error, setError] = useState<string | null>(null);
   const [created, setCreated] = useState<CreatedUser | null>(null);
   const [elapsed, setElapsed] = useState(0);
+
+  const [activeIndex, setActiveIndex] = useState(0);
+  const [fingerStatuses, setFingerStatuses] = useState<Record<Finger, FingerStatus>>(defaultStatuses());
 
   useEffect(() => {
     if (phase !== "scanning") return;
@@ -61,8 +69,6 @@ export default function Enroll() {
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
-
-    // Ensure at least two words (First and Last name)
     const parts = name.trim().split(/\s+/);
     if (parts.length < 2) {
       setError("Please enter a full name (First and Last name).");
@@ -73,17 +79,43 @@ export default function Enroll() {
     setElapsed(0);
     setError(null);
     setPhase("scanning");
+    setActiveIndex(0);
 
-    try {
-      const res = await api<{ user: CreatedUser; scansUsed: number }>("/users/enroll", {
-        method: "POST",
-        body: { name: name.trim(), role },
-      });
-      setCreated(res.user);
-      setPhase("done");
-    } catch (err) {
-      setError(explain(err));
-      setPhase("error");
+    const initial = defaultStatuses();
+    initial[FINGER_ORDER[0]] = "active";
+    setFingerStatuses(initial);
+
+    // THIS IS THE REAL LOOP.
+    // It sends one request, waits for the C# bridge to return, then moves to the next finger.
+    for (let i = 0; i < FINGER_ORDER.length; i++) {
+      const currentFinger = FINGER_ORDER[i];
+
+      try {
+        const res = await api<{ user: CreatedUser; scansUsed: number }>("/users/enroll", {
+          method: "POST",
+          body: { name: name.trim(), role },
+        });
+
+        // Mark current finger as done
+        setFingerStatuses(prev => ({ ...prev, [currentFinger]: "done" }));
+
+        // If it's the last finger, we're done!
+        if (i === FINGER_ORDER.length - 1) {
+          setCreated(res.user);
+          setPhase("done");
+        } else {
+          // Otherwise, highlight the NEXT finger in blue
+          const nextFinger = FINGER_ORDER[i + 1];
+          setFingerStatuses(prev => ({ ...prev, [nextFinger]: "active" }));
+          setActiveIndex(i + 1);
+        }
+      } catch (err) {
+        // Mark this finger red and stop the whole process
+        setFingerStatuses(prev => ({ ...prev, [currentFinger]: "error" }));
+        setError(explain(err));
+        setPhase("error");
+        return;
+      }
     }
   }
 
@@ -93,6 +125,8 @@ export default function Enroll() {
     setCreated(null);
     setError(null);
     setPhase("form");
+    setActiveIndex(0);
+    setFingerStatuses(defaultStatuses());
   }
 
   return (
@@ -135,10 +169,6 @@ export default function Enroll() {
             </p>
           </div>
 
-          <p className="hint" style={{ marginBottom: "1.25rem" }}>
-            Close the access screen on this computer first. It keeps the scanner busy and can steal a scan.
-          </p>
-
           <button className="btn" type="submit" disabled={!name.trim()}>
             <Fingerprint size={18} aria-hidden="true" />
             Start scanning
@@ -153,23 +183,19 @@ export default function Enroll() {
             <div>
               <h2>Scanning {name}</h2>
               <p className="hint num">
-                10 scans, {elapsed} s elapsed
+                Finger {activeIndex + 1} of 10 ({FINGER_LABELS[FINGER_ORDER[activeIndex]]}) — {elapsed} s elapsed
               </p>
             </div>
           </div>
-          <ol className="steps">
-            <li>A small "Scanner ready" window appears in the bottom-right corner of the screen.</li>
-            <li>Place your <strong>Right Thumb</strong> on the glass, hold for 2 seconds, then lift.</li>
-            <li>Place your <strong>Right Index</strong> finger, then lift.</li>
-            <li>Place your <strong>Right Middle</strong> finger, then lift.</li>
-            <li>Place your <strong>Right Ring</strong> finger, then lift.</li>
-            <li>Place your <strong>Right Pinky</strong> finger, then lift.</li>
-            <li>Place your <strong>Left Thumb</strong> on the glass, then lift.</li>
-            <li>Place your <strong>Left Index</strong> finger, then lift.</li>
-            <li>Place your <strong>Left Middle</strong> finger, then lift.</li>
-            <li>Place your <strong>Left Ring</strong> finger, then lift.</li>
-            <li>Place your <strong>Left Pinky</strong> finger, then lift. Done.</li>
-          </ol>
+
+          <HandTracker statuses={fingerStatuses} />
+
+          <div style={{ textAlign: "center", marginTop: "1rem" }}>
+            <h3 style={{ fontSize: "1.25rem", marginBottom: "0.5rem" }}>
+              Place your <strong style={{ color: "#3b82f6" }}>{FINGER_LABELS[FINGER_ORDER[activeIndex]]}</strong> on the scanner
+            </h3>
+            <p className="hint">Hold your finger still for 2 seconds, then lift.</p>
+          </div>
         </div>
       )}
 

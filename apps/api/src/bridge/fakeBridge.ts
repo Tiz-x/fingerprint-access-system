@@ -27,12 +27,11 @@ export const fakeBridge: BridgeClient = {
     return { ok: true, fmd, quality: 80 + Math.floor(Math.random() * 20) };
   },
 
-  async enroll(scans: number): Promise<EnrollResult> {
-    if (scans < 1 || scans > 10) {
-      return { ok: false, error: "POOR_QUALITY" };
-    }
-    const fmd = makeFmd();
-    return { ok: true, fmd, scansUsed: scans };
+   async enroll(scans: number): Promise<EnrollResult> {
+    // Generate an array of fake templates
+    const fmds = Array.from({ length: scans }, () => makeFmd());
+    
+    return { ok: true, fmds, scansUsed: scans };
   },
 
   async identify(

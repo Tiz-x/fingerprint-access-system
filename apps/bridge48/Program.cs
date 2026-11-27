@@ -38,27 +38,23 @@ static class Program
 
 class FmdOutcome { public string B64; public string Error; }
 
-// ===== Worker: one capture, then exit. Same pattern as the working captest. =====
+// ===== Worker: one capture, wait for lift, then exit. =====
 class CaptureWorkerForm : Form
 {
     ReaderCollection readers;
     Reader reader;
-    readonly Reader.CaptureCallback handler;
     readonly Label label = new Label { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter };
-    readonly System.Windows.Forms.Timer deadline = new System.Windows.Forms.Timer { Interval = 25000 };
     volatile bool finished;
 
-    // Window Focus Win32 APIs
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll")] static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
 
     void BringToFrontHard()
     {
-        const byte VK_MENU = 0x12;          // the ALT key
+        const byte VK_MENU = 0x12;
         const uint KEYEVENTF_KEYUP = 0x2;
-        keybd_event(VK_MENU, 0, 0, UIntPtr.Zero);              // a keypress lets us take focus
+        keybd_event(VK_MENU, 0, 0, UIntPtr.Zero);
         keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
-
         WindowState = FormWindowState.Normal;
         TopMost = true;
         Show();
@@ -76,67 +72,52 @@ class CaptureWorkerForm : Form
         var area = Screen.PrimaryScreen.WorkingArea;
         Location = new Point(area.Right - Width - 16, area.Bottom - Height - 16);
         Controls.Add(label);
-        handler = new Reader.CaptureCallback(OnCaptured);
         
-        // Force window to front on start
-        Shown += (s, e) => { BringToFrontHard(); Start(); };     
-        deadline.Tick += (s, e) => Finish("ERROR:TIMEOUT_NO_FINGER");
+        Shown += (s, e) => { BringToFrontHard(); StartCapture(); };     
     }
 
-    void Start()
+    void StartCapture()
     {
         try
         {
-            // Change A: Watch stdin for cancellation
-            var cancelWatcher = new Thread(() =>
-            {
-                try
-                {
-                    string line;
-                    while ((line = Console.In.ReadLine()) != null)
-                        if (line == "CANCEL") { Finish("ERROR:CANCELLED"); break; }
-                }
-                catch { }
-            }) { IsBackground = true };
-            cancelWatcher.Start();
-
             readers = ReaderCollection.GetReaders();
             if (readers.Count == 0) { Finish("ERROR:DEVICE_NOT_FOUND"); return; }
             reader = readers[0];
 
             var open = reader.Open(Constants.CapturePriority.DP_PRIORITY_EXCLUSIVE);
             if (open != Constants.ResultCode.DP_SUCCESS) { Finish("ERROR:OPEN_FAILED_" + open); return; }
-            reader.On_Captured += handler;
-
-            reader.GetStatus();
-            if (reader.Status.Status == Constants.ReaderStatuses.DP_STATUS_NEED_CALIBRATION)
-                reader.Calibrate();
-
-            var rc = reader.CaptureAsync(
-                Constants.Formats.Fid.ANSI,
-                Constants.CaptureProcessing.DP_IMG_PROC_DEFAULT,
-                reader.Capabilities.Resolutions[0]);
-            if (rc != Constants.ResultCode.DP_SUCCESS) { Finish("ERROR:CAPTURE_START_FAILED_" + rc); return; }
 
             label.Text = "Place your finger now";
-            deadline.Start();
             Console.WriteLine("READY");
             Console.Out.Flush();
+
+            // THIS IS THE MAGIC FIX: Synchronous capture blocks the thread until a finger is placed.
+            // Timeout set to 120000ms (2 minutes). It will literally wait for you.
+            var result = reader.Capture(
+                Constants.Formats.Fid.ANSI,
+                Constants.CaptureProcessing.DP_IMG_PROC_DEFAULT,
+                120000, 
+                reader.Capabilities.Resolutions[0]
+            );
+
+            if (result.ResultCode != Constants.ResultCode.DP_SUCCESS)
+            {
+                Finish("ERROR:" + result.ResultCode);
+                return;
+            }
+
+            if (result.Data == null || result.Quality != Constants.CaptureQuality.DP_QUALITY_GOOD)
+            {
+                Finish("ERROR:POOR_QUALITY_" + result.Quality);
+                return;
+            }
+
+            var fmd = FeatureExtraction.CreateFmdFromFid(result.Data, Constants.Formats.Fmd.ANSI);
+            if (fmd.ResultCode != Constants.ResultCode.DP_SUCCESS) { Finish("ERROR:" + fmd.ResultCode); return; }
+
+            Finish("RESULT:" + Convert.ToBase64String(Encoding.UTF8.GetBytes(Fmd.SerializeXml(fmd.Data))));
         }
         catch (Exception ex) { Finish("ERROR:EXCEPTION_" + ex.Message.Replace('\r', ' ').Replace('\n', ' ')); }
-    }
-
-    void OnCaptured(CaptureResult r)
-    {
-        if (r.Quality == Constants.CaptureQuality.DP_QUALITY_CANCELED) return;
-        if (r.ResultCode != Constants.ResultCode.DP_SUCCESS) { Finish("ERROR:" + r.ResultCode); return; }
-        if (r.Data == null || r.Quality != Constants.CaptureQuality.DP_QUALITY_GOOD)
-        { Finish("ERROR:POOR_QUALITY_" + r.Quality); return; }
-
-        var fmd = FeatureExtraction.CreateFmdFromFid(r.Data, Constants.Formats.Fmd.ANSI);
-        if (fmd.ResultCode != Constants.ResultCode.DP_SUCCESS) { Finish("ERROR:" + fmd.ResultCode); return; }
-
-        Finish("RESULT:" + Convert.ToBase64String(Encoding.UTF8.GetBytes(Fmd.SerializeXml(fmd.Data))));
     }
 
     void Finish(string line)
@@ -153,12 +134,10 @@ class CaptureWorkerForm : Form
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
-        deadline.Stop();
         try
         {
             if (reader != null)
             {
-                reader.On_Captured -= handler;
                 reader.CancelCapture();
                 reader.Dispose();
             }
@@ -179,7 +158,6 @@ class BridgeForm : Form
     HttpListener listener;
     readonly Label statusLabel = new Label { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter };
 
-    // Change B: Cancellation fields
     int cancelGeneration;
     Process currentWorker;
     readonly object workerLock = new object();
@@ -201,7 +179,6 @@ class BridgeForm : Form
         if (IsHandleCreated && !IsDisposed) BeginInvoke(new Action(() => statusLabel.Text = text));
     }
 
-    // ---------- scanner access via short-lived worker processes ----------
     async Task<bool> CheckDevice()
     {
         try
@@ -222,11 +199,10 @@ class BridgeForm : Form
         catch { return false; }
     }
 
-    // Change C: Updated CaptureToFmd with cancellation support
     async Task<FmdOutcome> CaptureToFmd(int timeoutMs)
     {
         int gen = Volatile.Read(ref cancelGeneration);
-        await gate.WaitAsync();   // one capture at a time
+        await gate.WaitAsync();
         try
         {
             if (Volatile.Read(ref cancelGeneration) != gen)
@@ -275,7 +251,6 @@ class BridgeForm : Form
         finally { gate.Release(); }
     }
 
-    // Change D: CancelCurrentScan
     void CancelCurrentScan()
     {
         Interlocked.Increment(ref cancelGeneration);
@@ -285,7 +260,6 @@ class BridgeForm : Form
 
         try { p.StandardInput.WriteLine("CANCEL"); p.StandardInput.Flush(); } catch { }
 
-        // If it hasn't closed itself after 2.5 s, end it.
         Task.Run(async () =>
         {
             await Task.Delay(2500);
@@ -305,7 +279,6 @@ class BridgeForm : Form
 
     static object Err(string e) { return new { ok = false, error = e }; }
 
-    // ---------- endpoints ----------
     async Task<object> DoCapture()
     {
         var r = await CaptureToFmd(35000);
@@ -315,22 +288,13 @@ class BridgeForm : Form
 
         async Task<object> DoEnroll(JObject body)
     {
-        // Always capture 10 fingers
-        int scans = 10; 
+        // The Node API now calls this endpoint 10 times (once per finger).
+        // So we only capture ONE finger per request here.
+        Log("Waiting for finger...");
+        var r = await CaptureToFmd(120000); // Increase timeout to 2 minutes!
+        if (r.Error != null) return Err(r.Error);
         
-        var results = new List<string>();
-        for (int i = 0; i < scans; i++)
-        {
-            Log($"Enroll scan {i + 1} of {scans}");
-            var r = await CaptureToFmd(35000);
-            if (r.Error != null) return Err(r.Error);
-            
-            results.Add(r.B64);
-            await Task.Delay(800); // time to lift finger
-        }
-
-        // Return an array of 10 distinct templates
-        return new { ok = true, fmds = results, scansUsed = scans };
+        return new { ok = true, fmd = r.B64, scansUsed = 1 };
     }
 
     object DoIdentify(JObject body)
@@ -380,7 +344,6 @@ class BridgeForm : Form
         return o == null ? null : o.GetValue(name, StringComparison.OrdinalIgnoreCase);
     }
 
-    // ---------- HTTP plumbing ----------
     void StartHttp()
     {
         try
@@ -438,7 +401,6 @@ class BridgeForm : Form
             else if (path == "/capture" && method == "POST") result = await DoCapture();
             else if (path == "/enroll" && method == "POST") result = await DoEnroll(body);
             else if (path == "/identify" && method == "POST") result = DoIdentify(body);
-            // Change E: /cancel endpoint
             else if (path == "/cancel" && method == "POST") { CancelCurrentScan(); result = new { ok = true }; }
             else { Respond(ctx, 404, Err("NOT_FOUND")); return; }
 

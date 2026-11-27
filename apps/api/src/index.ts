@@ -3,13 +3,18 @@ import Fastify from "fastify";
 import rateLimit from "@fastify/rate-limit";
 import cors from "@fastify/cors";
 import helmet from "@fastify/helmet";
+import fastifyStatic from "@fastify/static";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
 import { bridge } from "./bridge/index.js";
 import { authRoutes } from "./routes/auth.js";
 import { userRoutes } from "./routes/users.js";
 import { accessRoutes } from "./routes/access.js";
 import { logRoutes } from "./routes/logs.js";
 import { initRealtime } from "./realtime.js";
-import { requireAdmin } from "./auth.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const app = Fastify({ logger: true });
 
@@ -29,7 +34,12 @@ app.addContentTypeParser(
 await app.register(rateLimit, { global: false });
 
 await app.register(cors, {
-  origin: ["http://localhost:5173", "http://127.0.0.1:5173"],
+  origin: [
+    "http://localhost:5173", 
+    "http://127.0.0.1:5173",
+    "http://localhost:3000",
+    "http://127.0.0.1:3000"
+  ],
   credentials: false,
 });
 
@@ -37,14 +47,35 @@ await app.register(helmet, {
   contentSecurityPolicy: false,
 });
 
-app.get("/health", async () => ({ ok: true }));
-app.get("/bridge/health", async () => bridge.health());
-app.post("/bridge/capture", { preHandler: requireAdmin }, async () => bridge.capture());
+// API Routes
+app.get("/api/health", async () => ({ ok: true }));
+app.get("/api/bridge/health", async () => bridge.health());
+app.post("/api/bridge/capture", async () => bridge.capture());
 
-await app.register(authRoutes);
-await app.register(userRoutes);
-await app.register(accessRoutes);
-await app.register(logRoutes);
+await app.register(authRoutes, { prefix: "/api" });
+await app.register(userRoutes, { prefix: "/api" });
+await app.register(accessRoutes, { prefix: "/api" });
+await app.register(logRoutes, { prefix: "/api" });
+
+// Serve the React Frontend (Production Build)
+await app.register(fastifyStatic, {
+  root: path.join(__dirname, "../../web/dist"), 
+  wildcard: false,
+  // Do NOT add a custom setHeaders here. Let Fastify handle the MIME types.
+});
+
+// Handle React Router (Fallback to index.html for frontend routes ONLY)
+app.setNotFoundHandler((req, res) => {
+  if (
+    req.raw.url?.startsWith("/api") || 
+    req.raw.url?.startsWith("/socket.io") ||
+    req.raw.url?.includes(".") 
+  ) {
+    res.status(404).send({ error: "Not found" });
+  } else {
+    res.sendFile("index.html");
+  }
+});
 
 await app.ready();
 
